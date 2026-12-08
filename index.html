@@ -30,6 +30,8 @@ button{cursor:pointer}
 :focus-visible{outline:3px solid var(--due);outline-offset:2px}
 @media (prefers-reduced-motion:reduce){*,*::before,*::after{animation:none!important;transition:none!important}}
 </style>
+<script src="firebase-config.js"></script>
+<script defer src="sync.js"></script>
 </head>
 <body>
 <style>
@@ -184,7 +186,7 @@ const sv=(p)=>`<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke
 const I={left:sv('<path d="M15 5l-7 7 7 7"/>'),right:sv('<path d="M9 5l7 7-7 7"/>'),pen:sv('<path d="M4 20h4L19 9l-4-4L4 16z"/>'),home:sv('<path d="M3 11l9-7 9 7v9h-6v-6H9v6H3z"/>'),chart:sv('<path d="M5 20V11M12 20V4M19 20v-7"/>'),gear:sv('<circle cx="12" cy="12" r="3.2"/><path d="M12 2.5v3M12 18.5v3M2.5 12h3M18.5 12h3M5.3 5.3l2.1 2.1M16.6 16.6l2.1 2.1M5.3 18.7l2.1-2.1M16.6 7.4l2.1-2.1"/>'),bolt:sv('<path d="M13 2L5 14h6l-1 8 8-12h-6z"/>'),drop:sv('<path d="M12 3s6 7 6 11a6 6 0 01-12 0c0-4 6-11 6-11z"/>'),plus:sv('<path d="M12 5v14M5 12h14"/>'),minus:sv('<path d="M5 12h14"/>')};
 
 /* ---------- state ---------- */
-function addRoom(S,fid,name){const id='r'+(++S.seq);S.rooms[id]={id,name,floor:fid,rent:0,tenant:null};S.floors.find(f=>f.id===fid).rooms.push(id);return id}
+function addRoom(S,fid,name,uniq){const id=uniq?'r'+Date.now().toString(36)+Math.random().toString(36).slice(2,5):'r'+(++S.seq);S.rooms[id]={id,name,floor:fid,rent:0,tenant:null};S.floors.find(f=>f.id===fid).rooms.push(id);return id}
 function fresh(){
   const S={v:2,updatedAt:0,start:THIS,name:'Nhà trọ của tôi',set:{elec:3500,water:20000,wmode:'meter',wper:100000,net:20000,trash:0,due:5},bank:{no:'',holder:'',bank:''},floors:[],rooms:{},bills:{},seq:0};
   const addF=(name,names)=>{const id='f'+(++S.seq);S.floors.push({id,name,rooms:[]});names.forEach(n=>addRoom(S,id,n))};
@@ -203,10 +205,47 @@ const SKEY='nhatro.snap';
 function snaps(){try{const L=JSON.parse(localStorage.getItem(SKEY));return Array.isArray(L)?L:[]}catch(e){return[]}}
 function snapshot(keep){try{const L=snaps();if(!keep&&L[0]&&L[0].day===TODAY&&!L[0].keep)L.shift();L.unshift({day:TODAY,at:Date.now(),keep:!!keep,data:JSON.stringify(S)});localStorage.setItem(SKEY,JSON.stringify(L.slice(0,12)))}catch(e){}}
 let asked=false;function persist(){if(asked)return;asked=true;try{navigator.storage&&navigator.storage.persist&&navigator.storage.persist().catch(()=>{})}catch(e){}}
-function save(){S.updatedAt=Date.now();localSave();persist();clearTimeout(tmr);tmr=setTimeout(()=>{snapshot();push()},900)}
+function save(){S.updatedAt=Date.now();localSave();persist();clearTimeout(tmr);tmr=setTimeout(()=>{snapshot();push();pushChanged()},900)}
 let dl=null;
 async function push(){if(!ref)return;try{await ref.set(JSON.parse(JSON.stringify(S)))}catch(e){}}
-const syncTxt=()=>ref?'Đã lưu vào tài khoản':'Lưu trên điện thoại này';
+const hm=t=>{const d=new Date(t);return pad(d.getHours())+':'+pad(d.getMinutes())};
+const syncTxt=()=>SY.user?(SY.err?'Lỗi đồng bộ':!navigator.onLine?'Chưa có mạng · sẽ đồng bộ sau':SY.ready?'Đã đồng bộ':'Đang đồng bộ…'):SY.api?'Chưa bật đồng bộ':ref?'Đã lưu vào tài khoản':'Lưu trên điện thoại này';
+
+/* ---------- sync between devices (Firebase, when configured) ---------- */
+const SY={api:null,user:null,ready:false,err:'',last:0,unsub:null,snapped:false,pend:false};
+let sent={};
+const sentKey=()=>'nhatro.sent.'+(SY.user?SY.user.uid:'');
+function saveSent(){try{localStorage.setItem(sentKey(),JSON.stringify(sent))}catch(e){}}
+function syncParts(){const {bills,rooms,at,updatedAt,hideHint,...main}=S;const P={main:JSON.stringify(main)};for(const id in rooms)P['r'+id]=JSON.stringify(rooms[id]);for(const m in bills||{})for(const id in bills[m])P['b'+m+'_'+id]=JSON.stringify(bills[m][id]);return P}
+function pushChanged(){if(!SY.api||!SY.user||!SY.ready)return;const P=syncParts();S.at=S.at||{};let n=0;
+  for(const k in P)if(P[k]!==sent[k]){const at=Date.now();S.at[k]=at;sent[k]=P[k];SY.api.put(k,P[k],at);n++}
+  for(const k in sent)if(!(k in P)&&k!=='main'&&sent[k]!=='{}'){const at=Date.now();S.at[k]=at;sent[k]='{}';SY.api.put(k,'{}',at);n++}
+  if(n){saveSent();localSave()}}
+function applyPart(k,d){const o=JSON.parse(d);
+  const empty=!o||!Object.keys(o).length;
+  if(k==='main'){S=norm({...o,rooms:S.rooms,bills:S.bills,at:S.at,updatedAt:S.updatedAt,hideHint:S.hideHint})}
+  else if(k[0]==='r'){const id=k.slice(1);if(empty){delete S.rooms[id];S.floors.forEach(f=>f.rooms=f.rooms.filter(x=>x!==id))}
+    else{S.rooms[id]=o;const f=S.floors.find(x=>x.id===o.floor);if(f&&!f.rooms.includes(id))f.rooms.push(id)}}
+  else if(k[0]==='b'){const [m,id]=k.slice(1).split('_');if(empty){if(S.bills[m]){delete S.bills[m][id];if(!Object.keys(S.bills[m]).length)delete S.bills[m]}}else(S.bills[m]??={})[id]=o}}
+function onRemote(docs,fromCache){S.at=S.at||{};let ch=false;const P=syncParts();
+  for(const x of docs){if(x.pending||!x.d||x.d===sent[x.k])continue;
+    const dirty=P[x.k]!==undefined&&P[x.k]!==sent[x.k];
+    const la=dirty?Math.max(S.at[x.k]||0,S.updatedAt||0):(S.at[x.k]??(S.updatedAt||0));
+    if(x.at>=la){try{if(!SY.snapped&&S.updatedAt){snapshot(true);SY.snapped=true}applyPart(x.k,x.d);sent[x.k]=x.d;S.at[x.k]=x.at;ch=true}catch(e){}}
+    else delete sent[x.k]}
+  if(ch){saveSent();localSave()}
+  if(!fromCache){SY.ready=true;SY.err='';SY.last=Date.now();pushChanged()}
+  softRender()}
+function softRender(){const a=document.activeElement;if(a&&a.closest&&a.closest('#view')&&/INPUT|TEXTAREA|SELECT/.test(a.tagName)||Object.keys(edit).length||!$('#sheet').hidden){SY.pend=true;const l=document.querySelector('.sync');if(l)l.textContent=syncTxt();return}SY.pend=false;render()}
+document.addEventListener('focusout',()=>setTimeout(()=>{if(SY.pend)softRender()},50));
+addEventListener('online',()=>softRender());addEventListener('offline',()=>softRender());
+function initSync(){const B=window.NhaTroBackend,cfg=window.FIREBASE_CONFIG;if(SY.api||!B||!cfg||!cfg.apiKey)return;
+  try{B.init(cfg)}catch(e){return}SY.api=B;
+  B.onAuth(u=>{if(SY.unsub){SY.unsub();SY.unsub=null}SY.user=u;SY.ready=false;SY.err='';
+    try{sent=JSON.parse(localStorage.getItem(sentKey()))||{}}catch(e){sent={}}
+    if(u)SY.unsub=B.listen(u.uid,onRemote,e=>{SY.err=String(e&&e.code||e);softRender()});
+    softRender()})}
+const authMsg=e=>({'auth/invalid-credential':'Sai email hoặc mật khẩu','auth/wrong-password':'Sai email hoặc mật khẩu','auth/user-not-found':'Sai email hoặc mật khẩu','auth/email-already-in-use':'Email này đã có tài khoản, hãy bấm Đăng nhập','auth/weak-password':'Mật khẩu cần ít nhất 6 ký tự','auth/invalid-email':'Email không đúng','auth/missing-password':'Nhập mật khẩu','auth/network-request-failed':'Không có mạng','auth/too-many-requests':'Thử quá nhiều lần, đợi một lúc nhé','auth/operation-not-allowed':'Chưa bật đăng nhập bằng email trong Firebase'}[e&&e.code]||'Không thực hiện được, thử lại sau');
 
 /* ---------- bills ---------- */
 function makeBill(id){const r=S.rooms[id],s=S.set;return {eo:null,en:null,wo:null,wn:null,rent:r.rent||0,net:s.net,ep:s.elec,wp:s.water,wmode:s.wmode,wper:s.wper,trash:s.trash,extra:0,note:'',minus:0,paid:false,paidAt:'',due:'',name:r.tenant?.name||'',people:r.tenant?.people||1}}
@@ -364,6 +403,9 @@ ${fld('Cách tính tiền nước',`<select class="f" id="s-wmode"><option value
 <h2 class="sect">Tầng và phòng</h2>
 <section class="card">${S.floors.map(f=>`<div class="fm"><input class="f" data-fl="${f.id}" value="${esc(f.name)}" aria-label="Tên tầng"><button class="btn sm" data-act="addRoom" data-id="${f.id}">+ Phòng</button><button class="btn sm warn" data-act="delFloor" data-id="${f.id}">Xóa</button><small>${f.rooms.length} phòng: ${esc(f.rooms.map(id=>S.rooms[id].name).join(', '))}</small></div>`).join('')}
 <button class="add" style="margin:4px 0 0" data-act="addFloor">+ Thêm tầng</button><p class="note">Đổi tên hoặc xóa một phòng: mở phòng đó rồi bấm vào tên phòng.</p></section>
+${SY.api?`<h2 class="sect">Đồng bộ máy tính và điện thoại</h2><section class="card">${SY.user?`<p style="margin:0">Đang đồng bộ với <b>${esc(SY.user.email)}</b></p><p class="note">${esc(syncTxt())}${SY.last?' · lần cuối '+hm(SY.last):''}${SY.err?' ('+esc(SY.err)+')':''}. Nhập ở máy nào, các máy khác đăng nhập cùng email sẽ thấy.</p><button class="btn" data-act="syncOut">Đăng xuất</button>`:
+`<p class="note" style="margin-top:0">Đăng nhập cùng một email trên điện thoại và máy tính. Dữ liệu đang có trên máy này sẽ được gộp vào tài khoản.</p><div class="form">${fld('Email',`<input class="f" id="y-mail" type="email" autocomplete="username" inputmode="email">`)}${fld('Mật khẩu (ít nhất 6 ký tự)',`<input class="f" id="y-pass" type="password" autocomplete="current-password">`)}</div>
+<div class="btns"><button class="btn pri" data-act="syncIn">Đăng nhập</button><button class="btn" data-act="syncUp">Tạo tài khoản</button><button class="btn" data-act="syncReset">Quên mật khẩu</button></div>`}</section>`:''}
 <h2 class="sect">Sao lưu dữ liệu</h2>
 <section class="card"><p class="note" style="margin-top:0">Dữ liệu lưu trên điện thoại này${ref?' và trong tài khoản':''}. Lần sao lưu cuối: <b>${S.lastBackup?dmy(S.lastBackup):'chưa có'}</b>. Nên lưu một bản mỗi tháng.</p>
 <div class="btns" style="margin-top:0"><button class="btn pri" data-act="saveFile">Lưu file sao lưu vào máy</button><button class="btn" data-act="backup">Copy bản sao lưu (gửi Zalo)</button></div>
@@ -375,7 +417,7 @@ ${snaps().length?`<dl class="kv">${snaps().map((x,i)=>`<dt>${dmy(x.day)} lúc ${
 
 /* ---------- render ---------- */
 function render(){try{render0()}catch(err){$('#view').innerHTML=`<section class="card"><h2>Có lỗi khi hiển thị</h2><p class="note">Dữ liệu vẫn còn. Bấm nút dưới để copy bản sao lưu rồi gửi cho người làm app.</p><div class="btns"><button class="btn pri" data-act="backup">Copy bản sao lưu</button><button class="btn" data-go="">Về trang chính</button></div></section>`}}
-function render0(){const h=location.hash.slice(1);let html;
+function render0(){for(const f of S.floors)if(f.rooms.some(id=>!S.rooms[id]))f.rooms=f.rooms.filter(id=>S.rooms[id]);const h=location.hash.slice(1);let html;
   if(h.startsWith('tang-')){view='floor';html=viewFloor(h.slice(5))}
   else if(h.startsWith('phong-')){view='room';curRoom=h.slice(6);html=viewRoom(curRoom)}
   else if(h==='thong-ke'){view='stats';html=viewStats()}
@@ -447,6 +489,10 @@ document.addEventListener('click',e=>{
   case'edit':edit={[a.dataset.k]:true};render();break;
   case'cancel':edit={};render();break;
   case'demo':demo();break;
+  case'syncIn':case'syncUp':{const em=txt('y-mail'),pw=$('#y-pass').value;if(!em||!pw){toast('Nhập email và mật khẩu');return}a.disabled=true;
+    (act==='syncIn'?SY.api.signIn(em,pw):SY.api.signUp(em,pw)).then(()=>toast('Đã bật đồng bộ')).catch(e=>{a.disabled=false;toast(authMsg(e))});break}
+  case'syncReset':{const em=txt('y-mail');if(!em){toast('Nhập email trước');return}SY.api.reset(em).then(()=>toast('Đã gửi email đặt lại mật khẩu')).catch(e=>toast(authMsg(e)));break}
+  case'syncOut':sheet('Đăng xuất đồng bộ?','<p>Dữ liệu vẫn còn trên máy này, chỉ ngừng đồng bộ với các máy khác.</p>',[{label:'Đăng xuất',cls:'warn',fn:()=>{SY.api.signOut()}},{label:'Hủy'}]);break;
   case'hideHint':S.hideHint=true;save();render();break;
   case'copy':copy(a.dataset.t);break;
   case'mkBill':getBill(cur,curRoom,true);save();render();break;
@@ -462,8 +508,8 @@ document.addEventListener('click',e=>{
   case'renRoom':{const rr=S.rooms[id];sheet('Sửa phòng',`${fld('Tên phòng',`<input class="f" id="rn" value="${esc(rr.name)}">`)}${fld('Giá phòng cố định (đ)',numIn('rr',rr.rent))}${rr.tenant?'<p class="note">Muốn xóa phòng thì trả phòng trước.</p>':''}`,
     [{label:'Lưu',cls:'pri',fn:()=>{const n=txt('rn');if(n)rr.name=n;rr.rent=val('rr')||0;const b=S.bills[cur]?.[id];if(b&&!b.paid)b.rent=rr.rent;save();render()}},{label:'Hủy'},...(rr.tenant?[]:[{label:'Xóa phòng',cls:'warn',fn:()=>{const f=S.floors.find(x=>x.id===rr.floor);f.rooms=f.rooms.filter(x=>x!==id);delete S.rooms[id];save();go(f.rooms.length===1?'':'tang-'+f.id);toast('Đã xóa phòng')}}])]);break}
   case'renFloor':{const f=S.floors.find(x=>x.id===id);sheet('Đổi tên tầng',fld('Tên tầng',`<input class="f" id="fn" value="${esc(f.name)}">`),[{label:'Lưu',cls:'pri',fn:()=>{const n=txt('fn');if(n){f.name=n;save();render()}}},{label:'Hủy'}]);break}
-  case'addRoom':{const nid=addRoom(S,id,nextName(id));save();if(view==='floor')render();else render();toast('Đã thêm '+S.rooms[nid].name);break}
-  case'addFloor':{const fid='f'+(++S.seq);S.floors.push({id:fid,name:`Tầng ${S.floors.length}`,rooms:[]});save();if(view==='set')render();else go('tang-'+fid);break}
+  case'addRoom':{const nid=addRoom(S,id,nextName(id),true);save();if(view==='floor')render();else render();toast('Đã thêm '+S.rooms[nid].name);break}
+  case'addFloor':{const fid='f'+Date.now().toString(36);S.floors.push({id:fid,name:`Tầng ${S.floors.length}`,rooms:[]});save();if(view==='set')render();else go('tang-'+fid);break}
   case'delFloor':{const f=S.floors.find(x=>x.id===id);if(f.rooms.some(x=>S.rooms[x].tenant)){toast('Tầng còn người thuê, chưa xóa được');return}
     sheet(`Xóa ${f.name}?`,`<p>Xóa tầng và ${f.rooms.length} phòng trống của tầng này.</p>`,[{label:'Xóa',cls:'warn',fn:()=>{f.rooms.forEach(x=>delete S.rooms[x]);S.floors=S.floors.filter(x=>x!==f);save();render()}},{label:'Hủy'}]);break}
   case'saveSet':{const s=S.set;S.name=txt('s-name')||S.name;s.elec=val('s-elec')||0;s.due=Math.min(Math.max(val('s-due')||5,1),28);s.wmode=$('#s-wmode').value;s.water=val('s-water')||0;s.wper=val('s-wper')||0;s.net=val('s-net')||0;s.trash=val('s-trash')||0;
@@ -479,6 +525,7 @@ document.addEventListener('click',e=>{
 addEventListener('keydown',e=>{if(e.key==='Escape'&&!$('#sheet').hidden)closeSheet()});
 
 render();
+if(window.NhaTroBackend)initSync();else addEventListener('load',initSync);
 if(APP&&'serviceWorker' in navigator&&(location.protocol==='https:'||location.hostname==='localhost')){const had=!!navigator.serviceWorker.controller;navigator.serviceWorker.register('sw.js').catch(()=>{});navigator.serviceWorker.addEventListener('controllerchange',()=>{if(had&&!document.querySelector('#sheet:not([hidden])')&&!Object.keys(edit).length)location.reload()})}
 
 (async()=>{try{if(window.claude&&window.claude.use){dl=await window.claude.use('downloads');if(dl&&view==='set')render()}}catch(e){dl=null}})();
