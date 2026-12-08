@@ -12,4 +12,11 @@
 //   appId: "1:123456789:web:abcdef"
 // };
 
-window.FIREBASE_CONFIG = null;
+window.FIREBASE_CONFIG = {
+  apiKey: "AIzaSyCaOFcD5ToqI7gUEDvgpCEGKRx6NyR9sHs",
+  authDomain: "nhatro-43ec3.firebaseapp.com",
+  projectId: "nhatro-43ec3",
+  storageBucket: "nhatro-43ec3.firebasestorage.app",
+  messagingSenderId: "149558556432",
+  appId: "1:149558556432:web:5a3c712f801f84e5715795"
+};
